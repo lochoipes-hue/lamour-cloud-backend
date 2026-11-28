@@ -170,6 +170,36 @@ function sanitizeId(str) {
   return String(str || '').replace(/[^a-zA-Z0-9_-]/g, '');
 }
 
+const VALID_ANNOUNCEMENT_TYPES = new Set(['info', 'promo', 'important', 'maintenance']);
+
+function sanitizeAnnouncementUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.startsWith('#') || s.startsWith('?') || (s.startsWith('/') && !s.startsWith('//'))) {
+    return s.slice(0, 300);
+  }
+  try {
+    const u = new URL(s);
+    if (u.protocol === 'https:' || u.protocol === 'http:') {
+      return u.toString().slice(0, 500);
+    }
+  } catch (_) {}
+  return '';
+}
+
+function sortAnnouncements(list) {
+  if (!Array.isArray(list)) return [];
+  return [...list]
+    .filter(a => a && typeof a === 'object' && a.id)
+    .sort((a, b) => {
+      const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+      if (pinDiff !== 0) return pinDiff;
+      const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+      const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+      return tb - ta;
+    });
+}
+
 function normalizeEmail(str) {
   return String(str || '').trim().toLowerCase();
 }
@@ -271,6 +301,7 @@ function ensureAdminAndDefaults(core, auth) {
     invitations: [],
     bookings: [],
     consultations: [],
+    announcements: [],
     chatbotConfig: JSON.parse(JSON.stringify(DEFAULT_CHATBOT_CONFIG)),
   };
   nextCore.settings = nextCore.settings || {};
@@ -287,6 +318,7 @@ function ensureAdminAndDefaults(core, auth) {
   if (!Array.isArray(nextCore.invitations)) nextCore.invitations = [];
   if (!Array.isArray(nextCore.bookings)) nextCore.bookings = [];
   if (!Array.isArray(nextCore.consultations)) nextCore.consultations = [];
+  if (!Array.isArray(nextCore.announcements)) nextCore.announcements = [];
   if (!nextCore.chatbotConfig) nextCore.chatbotConfig = JSON.parse(JSON.stringify(DEFAULT_CHATBOT_CONFIG));
   for (const field of ['greeting', 'aiSystemPrompt', 'fallbackReply']) {
     if (typeof nextCore.chatbotConfig[field] === 'string' && /l['’]?amour(\s+atelier)?/i.test(nextCore.chatbotConfig[field])) {
@@ -1185,23 +1217,135 @@ async function routeApiRequest(
 
   const { core, auth } = await loadState(stores);
 
-  // 4. Public storefront data
+  // 4. Public storefront data (includes persistent active Admin Announcements!)
   if (action === 'public_store' && method === 'GET') {
     const safeSettings = { ...(core.settings || {}) };
     delete safeSettings.adminPin;
     delete safeSettings.paymentWebhookSecret;
     delete safeSettings.otpEmailWebhookUrl;
     delete safeSettings.otpSmsWebhookUrl;
+    const activeAnnouncements = sortAnnouncements((core.announcements || []).filter(a => a && a.active !== false));
     return jsonRes({
       ok: true,
       initialized: true,
       settings: safeSettings,
       templates: core.templates || [],
+      announcements: activeAnnouncements,
       chatbotConfig: core.chatbotConfig || DEFAULT_CHATBOT_CONFIG,
       oauth: getOAuthInfo(core, origin),
       paymentWebhookActive: isBankWebhookConfigured(core),
       paymentWebhookUrl: `${origin}/api?action=payment_webhook`,
     });
+  }
+
+  // 4b. Persistent Global Announcements (Public read active; Admin can read all & full CRUD!)
+  if (action === 'announcements' && method === 'GET') {
+    const includeAll = url.searchParams.get('all') === '1';
+    const user = includeAll ? getAuthUser(req, url, auth) : null;
+    const isAdmin = user?.role === 'admin';
+    const list = (includeAll && isAdmin)
+      ? sortAnnouncements(core.announcements || [])
+      : sortAnnouncements((core.announcements || []).filter(a => a && a.active !== false));
+    return jsonRes({ ok: true, announcements: list });
+  }
+
+  if (action === 'admin_announcement_save' && method === 'POST') {
+    const user = getAuthUser(req, url, auth);
+    if (!user || user.role !== 'admin') {
+      return jsonRes({ ok: false, error: 'Chỉ Quản trị viên mới được tạo hoặc chỉnh sửa thông báo.' }, 401);
+    }
+    const body = await parseJson(req);
+    const title = String(body.title || '').trim().slice(0, 160);
+    const content = String(body.content || '').trim().slice(0, 2000);
+    if (!title) return jsonRes({ ok: false, error: 'Vui lòng nhập tiêu đề thông báo.' }, 400);
+    if (!content) return jsonRes({ ok: false, error: 'Vui lòng nhập nội dung thông báo.' }, 400);
+
+    const rawType = String(body.type || 'info').trim().toLowerCase();
+    const type = VALID_ANNOUNCEMENT_TYPES.has(rawType) ? rawType : 'info';
+    const ctaLabel = String(body.ctaLabel || '').trim().slice(0, 50);
+    const ctaUrl = sanitizeAnnouncementUrl(body.ctaUrl || '');
+    const pinned = Boolean(body.pinned);
+    const active = body.active !== false;
+    const nowIso = new Date().toISOString();
+
+    core.announcements = Array.isArray(core.announcements) ? core.announcements : [];
+    const reqId = sanitizeId(body.id || '');
+    const existIdx = reqId ? core.announcements.findIndex(a => a && a.id === reqId) : -1;
+
+    let saved;
+    if (existIdx !== -1) {
+      const prev = core.announcements[existIdx];
+      saved = {
+        ...prev,
+        title,
+        content,
+        type,
+        ctaLabel,
+        ctaUrl,
+        pinned,
+        active,
+        updatedAt: nowIso,
+        updatedBy: user.name || 'Quản Trị Viên DaiLo Wedding',
+      };
+      core.announcements[existIdx] = saved;
+    } else {
+      saved = {
+        id: 'ann_' + crypto.randomBytes(5).toString('hex'),
+        title,
+        content,
+        type,
+        ctaLabel,
+        ctaUrl,
+        pinned,
+        active,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        createdBy: user.name || 'Quản Trị Viên DaiLo Wedding',
+      };
+      core.announcements.unshift(saved);
+    }
+
+    core.announcements = sortAnnouncements(core.announcements);
+    await saveCore(stores, core);
+    return jsonRes({ ok: true, announcement: saved, announcements: core.announcements });
+  }
+
+  if (action === 'admin_announcement_toggle' && method === 'POST') {
+    const user = getAuthUser(req, url, auth);
+    if (!user || user.role !== 'admin') {
+      return jsonRes({ ok: false, error: 'Chỉ Quản trị viên mới được thay đổi trạng thái thông báo.' }, 401);
+    }
+    const body = await parseJson(req);
+    const id = sanitizeId(body.id || '');
+    core.announcements = Array.isArray(core.announcements) ? core.announcements : [];
+    const idx = core.announcements.findIndex(a => a && a.id === id);
+    if (idx === -1) return jsonRes({ ok: false, error: 'Không tìm thấy thông báo này.' }, 404);
+    const item = core.announcements[idx];
+    if (typeof body.active === 'boolean') item.active = body.active;
+    else if (body.field === 'active') item.active = item.active === false;
+    if (typeof body.pinned === 'boolean') item.pinned = body.pinned;
+    else if (body.field === 'pinned') item.pinned = !item.pinned;
+    item.updatedAt = new Date().toISOString();
+    core.announcements = sortAnnouncements(core.announcements);
+    await saveCore(stores, core);
+    return jsonRes({ ok: true, announcement: item, announcements: core.announcements });
+  }
+
+  if (action === 'admin_announcement_delete' && method === 'POST') {
+    const user = getAuthUser(req, url, auth);
+    if (!user || user.role !== 'admin') {
+      return jsonRes({ ok: false, error: 'Chỉ Quản trị viên mới được xóa thông báo.' }, 401);
+    }
+    const body = await parseJson(req);
+    const id = sanitizeId(body.id || '');
+    core.announcements = Array.isArray(core.announcements) ? core.announcements : [];
+    const beforeLen = core.announcements.length;
+    core.announcements = core.announcements.filter(a => a && a.id !== id);
+    if (core.announcements.length === beforeLen) {
+      return jsonRes({ ok: false, error: 'Không tìm thấy thông báo cần xóa.' }, 404);
+    }
+    await saveCore(stores, core);
+    return jsonRes({ ok: true, deletedId: id, announcements: sortAnnouncements(core.announcements) });
   }
 
   // 5. OTP Send (Mandatory for Gmail & 10-digit VN Phone registration, plus real-gateway OTP login)
@@ -2254,6 +2398,7 @@ async function routeApiRequest(
       invitations: Array.isArray(body.invitations) ? body.invitations : core.invitations,
       bookings: [],
       consultations: Array.isArray(body.consultations) ? body.consultations : core.consultations,
+      announcements: Array.isArray(body.announcements) ? sortAnnouncements(body.announcements) : (core.announcements || []),
       chatbotConfig: body.chatbotConfig || core.chatbotConfig,
     };
     await saveCore(stores, nextCore);
