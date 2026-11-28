@@ -25,6 +25,10 @@ function buildTrialConfigServer(days = 1) {
     days: safeDays,
     startedAt: new Date(now).toISOString(),
     expiresAt: new Date(now + safeDays * 86400000).toISOString(),
+    shareCode: 'tr_' + crypto.randomBytes(4).toString('hex'),
+    linkRevoked: false,
+    revokedAt: '',
+    revokedBy: '',
     limits: {
       maxPhotos: safeDays === 1 ? 3 : safeDays === 2 ? 5 : 6,
       maxGuests: safeDays === 1 ? 5 : safeDays === 2 ? 10 : 15,
@@ -2599,25 +2603,33 @@ async function routeApiRequest(
     const id = sanitizeId(url.searchParams.get('id') || '');
     const mode = url.searchParams.get('mode') || 'guest';
     const isBlank = url.searchParams.get('blank') === '1';
+    const reqShareCode = sanitizeId(url.searchParams.get('ts') || '');
     const inv = (core.invitations || []).find(i => i.id === id);
     if (!inv) return jsonRes({ ok: false, error: 'Không tìm thấy thiệp cưới này' }, 404);
 
     const user = getAuthUser(req, url, auth);
+    const isAdminUser = user?.role === 'admin';
     if (mode === 'client') {
       const token = req.headers.get('x-client-token') || url.searchParams.get('token') || '';
       const uEmail = normalizeEmail(user?.email);
       const uPhone = sanitizePhone(user?.phone);
       const ok = (inv.clientToken && inv.clientToken === token)
-        || user?.role === 'admin'
+        || isAdminUser
         || (user && inv.order?.userId === user.id)
         || (uEmail && normalizeEmail(inv.order?.customerEmail) === uEmail)
         || (uPhone.length >= 9 && sanitizePhone(inv.order?.customerPhone) === uPhone);
       if (!ok) return jsonRes({ ok: false, error: 'Mã truy cập khách hàng không hợp lệ' }, 403);
+      if (inv.trial?.enabled && inv.order?.status !== 'paid' && !inv.trial.shareCode) {
+        inv.trial.shareCode = 'tr_' + crypto.randomBytes(4).toString('hex');
+        await saveCore(stores, core);
+      }
       return jsonRes({ ok: true, invitation: inv, settings: core.settings || {}, templates: core.templates || [] });
     }
 
     const status = inv.order?.status || 'trial';
-    const isPubliclyActive = status === 'paid' || status === 'deposit' || Boolean(inv.trial?.enabled) || user?.role === 'admin';
+    const isPaidOrDeposit = status === 'paid' || status === 'deposit';
+    const isTrial = !isPaidOrDeposit && Boolean(inv.trial?.enabled);
+    const isPubliclyActive = isPaidOrDeposit || isTrial || isAdminUser;
     if (!isPubliclyActive && !isBlank) {
       return jsonRes({
         ok: false,
@@ -2626,10 +2638,40 @@ async function routeApiRequest(
       }, 403);
     }
 
+    if (isTrial && !isAdminUser && !isBlank) {
+      if (inv.trial.linkRevoked || inv.permissions?.locked) {
+        return jsonRes({
+          ok: false,
+          linkRevoked: true,
+          paymentRequired: true,
+          error: 'Liên kết mẫu dùng thử này đã bị khóa hoặc hủy liên kết. Vui lòng nâng cấp gói chính thức để mở lại thiệp.',
+        }, 403);
+      }
+      const expMs = Date.parse(inv.trial.expiresAt || '');
+      if (Number.isFinite(expMs) && expMs <= Date.now()) {
+        return jsonRes({
+          ok: false,
+          trialExpired: true,
+          linkRevoked: true,
+          paymentRequired: true,
+          error: 'Liên kết mẫu dùng thử đã hết thời hạn và tự động khóa. Vui lòng thanh toán nâng cấp gói chính thức để kích hoạt lại toàn bộ ảnh và nội dung.',
+        }, 403);
+      }
+      if (inv.trial.shareCode && reqShareCode !== inv.trial.shareCode) {
+        return jsonRes({
+          ok: false,
+          linkRevoked: true,
+          paymentRequired: true,
+          error: 'Liên kết mẫu dùng thử cũ đã bị hủy liên kết hoặc không hợp lệ. Vui lòng lấy link dùng thử mới nhất hoặc nâng cấp gói chính thức.',
+        }, 403);
+      }
+    }
+
     const guestSafe = JSON.parse(JSON.stringify(inv));
     delete guestSafe.clientToken;
     delete guestSafe.guests;
     delete guestSafe.rsvps;
+    if (guestSafe.trial) delete guestSafe.trial.shareCode;
     guestSafe.order = { status, showWatermark: Boolean(inv.order?.showWatermark) };
     guestSafe.wishes = (guestSafe.wishes || []).filter(w => !w.hidden);
     if (isBlank && !isPubliclyActive) {
@@ -2642,6 +2684,74 @@ async function routeApiRequest(
       guestSafe.wishes = [];
     }
     return jsonRes({ ok: true, invitation: guestSafe, settings: core.settings || {} });
+  }
+
+  // 20b. Trial Link Control: Lock / Revoke / Rotate / Unlock Trial Share Link
+  if (action === 'trial_link_control' && method === 'POST') {
+    const id = sanitizeId(url.searchParams.get('id') || '');
+    const idx = (core.invitations || []).findIndex(i => i.id === id);
+    if (idx === -1) return jsonRes({ ok: false, error: 'Không tìm thấy thiệp cưới này' }, 404);
+    const inv = core.invitations[idx];
+    const user = getAuthUser(req, url, auth);
+    const token = req.headers.get('x-client-token') || url.searchParams.get('token') || '';
+    const isAdmin = user?.role === 'admin';
+    const uEmail = normalizeEmail(user?.email);
+    const uPhone = sanitizePhone(user?.phone);
+    const ok = isAdmin
+      || (inv.clientToken && inv.clientToken === token)
+      || (user && inv.order?.userId === user.id)
+      || (uEmail && normalizeEmail(inv.order?.customerEmail) === uEmail)
+      || (uPhone.length >= 9 && sanitizePhone(inv.order?.customerPhone) === uPhone);
+    if (!ok) return jsonRes({ ok: false, error: 'Không có quyền quản lý đường link của thiệp này' }, 403);
+
+    if (inv.order?.status === 'paid' || !inv.trial?.enabled) {
+      return jsonRes({ ok: false, error: 'Tính năng khóa/hủy liên kết chỉ áp dụng cho mẫu dùng thử chưa thanh toán.' }, 400);
+    }
+
+    const body = await parseJson(req);
+    const op = String(body.op || 'lock').trim().toLowerCase();
+    const nowIso = new Date().toISOString();
+    const expMs = Date.parse(inv.trial.expiresAt || '');
+    const isExpired = Number.isFinite(expMs) && expMs <= Date.now();
+
+    if (op === 'lock') {
+      inv.trial.linkRevoked = true;
+      inv.trial.revokedAt = nowIso;
+      inv.trial.revokedBy = isAdmin ? 'admin' : 'client';
+      inv.trial.shareCode = 'tr_' + crypto.randomBytes(4).toString('hex');
+      if (isAdmin) {
+        inv.permissions = { ...(inv.permissions || {}), locked: true };
+      }
+    } else if (op === 'revoke' || op === 'rotate' || op === 'unlock') {
+      if (!isAdmin && inv.trial.linkRevoked && inv.trial.revokedBy === 'admin') {
+        return jsonRes({
+          ok: false,
+          linkRevoked: true,
+          error: 'Liên kết mẫu dùng thử này đã bị Quản trị viên khóa. Vui lòng thanh toán nâng cấp gói chính thức hoặc liên hệ Zalo 0354 248 177.',
+        }, 403);
+      }
+      if (!isAdmin && isExpired) {
+        return jsonRes({
+          ok: false,
+          trialExpired: true,
+          error: 'Mẫu dùng thử đã hết thời hạn — vui lòng nâng cấp gói chính thức để mở lại link thiệp.',
+        }, 403);
+      }
+      inv.trial.linkRevoked = false;
+      inv.trial.revokedAt = '';
+      inv.trial.revokedBy = '';
+      inv.trial.shareCode = 'tr_' + crypto.randomBytes(4).toString('hex');
+      if (isAdmin && inv.permissions) {
+        inv.permissions.locked = false;
+      }
+    } else {
+      return jsonRes({ ok: false, error: 'Thao tác không hợp lệ (chỉ hỗ trợ lock, revoke, unlock).' }, 400);
+    }
+
+    inv.updatedAt = nowIso;
+    core.invitations[idx] = inv;
+    await saveCore(stores, core);
+    return jsonRes({ ok: true, invitation: inv, trial: inv.trial });
   }
 
   // 21. Client Update Invitation
